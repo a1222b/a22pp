@@ -6262,6 +6262,158 @@
         }
 
         let loginReminderIntervalId = null;
+        let firebaseLoginCompleting = false;
+        const FIREBASE_GOOGLE_REDIRECT_PENDING_KEY = 'sp_firebase_google_redirect_pending_v1';
+
+        // Safari على iPhone/iPad يمنع أو يتعامل بصورة غير مستقرة مع نوافذ OAuth المنبثقة.
+        // تشمل الدالة متصفحات iOS الأخرى وiPadOS الذي يعرّف نفسه أحياناً كجهاز Mac.
+        function isIOSBrowser() {
+            const ua = String(navigator.userAgent || '');
+            const platform = String(navigator.platform || '');
+            return /iPhone|iPad|iPod/i.test(ua) ||
+                (platform === 'MacIntel' && Number(navigator.maxTouchPoints || 0) > 1);
+        }
+
+        function setGoogleRedirectPending() {
+            const stamp = String(Date.now());
+            let stored = false;
+            try { sessionStorage.setItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY, stamp); stored = true; } catch (e) {}
+            // احتياط للأجهزة التي تمنع sessionStorage؛ تبقى القيمة مؤقتة وتُحذف بعد الاستعادة.
+            if (!stored) {
+                try { localStorage.setItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY, stamp); stored = true; } catch (e) {}
+            }
+            if (!stored) throw new Error('تعذر حفظ حالة تسجيل الدخول على هذا المتصفح. أوقف التصفح الخاص أو اسمح بتخزين بيانات الموقع ثم أعد المحاولة.');
+        }
+
+        function getGoogleRedirectPending() {
+            let stamp = null;
+            try { stamp = sessionStorage.getItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
+            if (!stamp) {
+                try { stamp = localStorage.getItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
+            }
+            const startedAt = Number(stamp);
+            if (!Number.isFinite(startedAt) || startedAt <= 0) return false;
+            // لا نسمح بإعادة استعمال حالة تحويل قديمة بعد نصف ساعة.
+            if (Date.now() - startedAt > 30 * 60 * 1000) {
+                clearGoogleRedirectPending();
+                return false;
+            }
+            return true;
+        }
+
+        function clearGoogleRedirectPending() {
+            try { sessionStorage.removeItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
+            try { localStorage.removeItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
+        }
+
+        function getGoogleLoginErrorMessage(loginError) {
+            const code = loginError && loginError.code ? loginError.code : '';
+            if (String(loginError && loginError.message || '').includes('أكمل إعداد firebaseConfig')) return loginError.message;
+            if (String(loginError && loginError.message || '').includes('تعذر حفظ حالة تسجيل الدخول')) return loginError.message;
+            if (code === 'auth/operation-not-allowed') return 'تسجيل الدخول بواسطة Google غير مفعّل. فعّله من Firebase Authentication ثم Sign-in method.';
+            if (code === 'auth/unauthorized-domain') return 'نطاق الموقع غير معتمد. أضف نطاق موقعك إلى Authorized domains في إعدادات Firebase Authentication.';
+            if (code === 'auth/popup-blocked') return 'المتصفح منع نافذة Google. على iPhone أعد المحاولة باستخدام Safari المحدث، وتأكد من السماح بالتخزين للموقع.';
+            if (code === 'auth/popup-closed-by-user') return 'أُغلقت نافذة Google قبل إكمال تسجيل الدخول.';
+            if (code === 'auth/cancelled-popup-request') return 'توجد نافذة تسجيل دخول أخرى قيد الفتح؛ أغلقها ثم أعد المحاولة.';
+            if (code === 'auth/redirect-cancelled-by-user') return 'تم إلغاء تسجيل الدخول قبل اكتماله. اضغط تسجيل الدخول باستخدام Google وحاول مجدداً.';
+            if (code === 'auth/redirect-operation-pending') return 'توجد عملية تحويل لتسجيل Google قيد التنفيذ. حدّث الصفحة ثم حاول مجدداً.';
+            if (code === 'auth/network-request-failed') return 'تعذر الاتصال بالإنترنت أثناء تسجيل الدخول.';
+            if (code === 'auth/too-many-requests') return 'محاولات كثيرة؛ انتظر قليلاً ثم أعد المحاولة.';
+            if (code === 'auth/account-exists-with-different-credential') return 'هذا البريد مرتبط بطريقة دخول أخرى في Firebase. راجع مسؤول النظام.';
+            return 'تعذر تسجيل الدخول باستخدام Google. تحقق من إعدادات Firebase والإنترنت ثم حاول مجدداً.';
+        }
+
+        async function completeFirebaseGoogleLogin(user) {
+            if (firebaseLoginCompleting) return;
+            if (!user || !user.uid) throw new Error('لم يرجع تسجيل Google حساباً صالحاً.');
+            firebaseLoginCompleting = true;
+            try {
+                activeFirebaseUser = user;
+                cloudReadyForWrites = false;
+                cloudLoadStarted = false;
+                cloudSavePending = false;
+                loadLocalStateForFirebaseUser(activeFirebaseUser.uid);
+
+                document.body.classList.remove('app-locked');
+                const gate = document.getElementById('login-gate');
+                if (gate) gate.classList.add('login-gate-hidden');
+                const pinInput = document.getElementById('login-code-input');
+                if (pinInput) pinInput.value = '';
+                normalizeAppState();
+                updateStatsBar();
+                switchTab(1);
+
+                // لا تبدأ المزامنة إلا بعد نجاح Google واستعادة بيانات الحساب نفسه.
+                await initializeFirebaseCloudSync();
+                checkDueCalendarReminders();
+                if (!loginReminderIntervalId) loginReminderIntervalId = window.setInterval(checkDueCalendarReminders, 15000);
+            } finally {
+                firebaseLoginCompleting = false;
+            }
+        }
+
+        async function handleGoogleRedirectReturn() {
+            if (!getGoogleRedirectPending()) return;
+            const error = document.getElementById('login-error');
+            const button = document.getElementById('login-submit-btn');
+            if (button) {
+                button.disabled = true;
+                button.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>جارٍ استكمال تسجيل Google...</span>';
+            }
+            if (error) error.classList.add('hidden');
+            try {
+                const services = initializeFirebaseServices();
+                services.auth.languageCode = 'ar';
+                // getRedirectResult يلتقط نتيجة Google بعد رجوع Safari إلى الموقع.
+                const result = await services.auth.getRedirectResult();
+                let user = result && result.user ? result.user : services.auth.currentUser;
+
+                // بعض إصدارات Safari تعيد currentUser بعد نتيجة التحويل بقليل؛ انتظر حدث التهيئة مرة واحدة.
+                if (!user) {
+                    user = await new Promise(resolve => {
+                        let unsubscribe = null;
+                        let settled = false;
+                        const finish = value => {
+                            if (settled) return;
+                            settled = true;
+                            if (unsubscribe) unsubscribe();
+                            resolve(value || null);
+                        };
+                        const timeoutId = window.setTimeout(() => finish(null), 10000);
+                        unsubscribe = services.auth.onAuthStateChanged(value => {
+                            window.clearTimeout(timeoutId);
+                            finish(value);
+                        }, () => {
+                            window.clearTimeout(timeoutId);
+                            finish(null);
+                        });
+                        // onAuthStateChanged قد يستدعي callback مباشرة في بعض البيئات؛ ألغِ الاشتراك حتى في هذه الحالة.
+                        if (settled && unsubscribe) unsubscribe();
+                    });
+                }
+
+                if (!user || !user.uid) {
+                    clearGoogleRedirectPending();
+                    throw new Error('لم تكتمل إعادة تسجيل الدخول من Google. تأكد من السماح بملفات تعريف الارتباط وبيانات الموقع في Safari ثم حاول مجدداً.');
+                }
+
+                clearGoogleRedirectPending();
+                await completeFirebaseGoogleLogin(user);
+            } catch (redirectError) {
+                console.error('Firebase Google redirect return failed:', redirectError);
+                clearGoogleRedirectPending();
+                if (error) {
+                    error.textContent = getGoogleLoginErrorMessage(redirectError);
+                    error.classList.remove('hidden');
+                }
+                document.body.classList.add('app-locked');
+            } finally {
+                if (button) {
+                    button.disabled = false;
+                    button.innerHTML = '<i class="fa-brands fa-google"></i><span>تسجيل الدخول باستخدام Google</span>';
+                }
+            }
+        }
 
         async function attemptLogin() {
             const pinInput = document.getElementById('login-code-input');
@@ -6281,54 +6433,40 @@
             }
             if (error) error.classList.add('hidden');
 
+            let redirectStarted = false;
             try {
                 const services = initializeFirebaseServices();
-                await services.auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+                // LOCAL يحافظ على تسجيل الحساب، وإذا منعه Safari نستخدم SESSION داخل نفس التبويب.
+                try {
+                    await services.auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+                } catch (persistenceError) {
+                    console.warn('Firebase LOCAL persistence unavailable; using SESSION:', persistenceError);
+                    await services.auth.setPersistence(firebase.auth.Auth.Persistence.SESSION);
+                }
                 services.auth.languageCode = 'ar';
 
-                // Google Provider: يفتح نافذة اختيار الحساب، ولا يحتاج إلى كلمة مرور داخل البرنامج.
                 const googleProvider = new firebase.auth.GoogleAuthProvider();
                 googleProvider.setCustomParameters({ prompt: 'select_account' });
-                const credential = await services.auth.signInWithPopup(googleProvider);
-                if (!credential || !credential.user || !credential.user.uid) {
-                    throw new Error('لم يرجع تسجيل Google حساباً صالحاً.');
+
+                if (isIOSBrowser()) {
+                    // iPhone/iPad: تحويل كامل بدلاً من Popup لتفادي حظر Safari للنوافذ المنبثقة.
+                    setGoogleRedirectPending();
+                    redirectStarted = true;
+                    await services.auth.signInWithRedirect(googleProvider);
+                    return;
                 }
 
-                activeFirebaseUser = credential.user;
-                cloudReadyForWrites = false;
-                cloudLoadStarted = false;
-                cloudSavePending = false;
-                loadLocalStateForFirebaseUser(activeFirebaseUser.uid);
-
-                document.body.classList.remove('app-locked');
-                const gate = document.getElementById('login-gate');
-                if (gate) gate.classList.add('login-gate-hidden');
-                if (pinInput) pinInput.value = '';
-                normalizeAppState();
-                updateStatsBar();
-                switchTab(1);
-
-                // لا تبدأ أي مزامنة أو قراءة سحابية قبل نجاح مصادقة Google.
-                await initializeFirebaseCloudSync();
-                checkDueCalendarReminders();
-                if (!loginReminderIntervalId) loginReminderIntervalId = window.setInterval(checkDueCalendarReminders, 15000);
+                // بقية الأجهزة تستمر باستخدام Popup كما في النسخة السابقة.
+                const credential = await services.auth.signInWithPopup(googleProvider);
+                await completeFirebaseGoogleLogin(credential && credential.user);
             } catch (loginError) {
                 console.error('Firebase Google login failed:', loginError);
-                const code = loginError && loginError.code ? loginError.code : '';
-                let message = 'تعذر تسجيل الدخول باستخدام Google. تحقق من إعدادات Firebase والإنترنت ثم حاول مجدداً.';
-                if (String(loginError.message || '').includes('أكمل إعداد firebaseConfig')) message = loginError.message;
-                else if (code === 'auth/operation-not-allowed') message = 'تسجيل الدخول بواسطة Google غير مفعّل. فعّله من Firebase Authentication ثم Sign-in method.';
-                else if (code === 'auth/unauthorized-domain') message = 'نطاق الموقع غير معتمد. أضف نطاق موقعك إلى Authorized domains في إعدادات Firebase Authentication.';
-                else if (code === 'auth/popup-blocked') message = 'المتصفح منع نافذة Google. اسمح بالنوافذ المنبثقة لهذا الموقع ثم أعد المحاولة.';
-                else if (code === 'auth/popup-closed-by-user') message = 'أُغلقت نافذة Google قبل إكمال تسجيل الدخول.';
-                else if (code === 'auth/cancelled-popup-request') message = 'توجد نافذة تسجيل دخول أخرى قيد الفتح؛ أغلقها ثم أعد المحاولة.';
-                else if (code === 'auth/network-request-failed') message = 'تعذر الاتصال بالإنترنت أثناء تسجيل الدخول.';
-                else if (code === 'auth/too-many-requests') message = 'محاولات كثيرة؛ انتظر قليلاً ثم أعد المحاولة.';
-                else if (code === 'auth/account-exists-with-different-credential') message = 'هذا البريد مرتبط بطريقة دخول أخرى في Firebase. راجع مسؤول النظام.';
-                if (error) { error.textContent = message; error.classList.remove('hidden'); }
+                clearGoogleRedirectPending();
+                if (error) { error.textContent = getGoogleLoginErrorMessage(loginError); error.classList.remove('hidden'); }
                 if (pinInput) pinInput.value = '';
             } finally {
-                if (button) {
+                // عند بدء Redirect ستُعاد تحميل الصفحة؛ لا نعيد الزر إلى حالته إلا إذا لم يبدأ التحويل.
+                if (!redirectStarted && button) {
                     button.disabled = false;
                     button.innerHTML = '<i class="fa-brands fa-google"></i><span>تسجيل الدخول باستخدام Google</span>';
                 }
@@ -6336,7 +6474,7 @@
         }
 
         // Keep the login code separate from student data and backups.
-        window.onload = function() {
+        window.onload = async function() {
             normalizeAppState();
             switchTab(1);
             setCloudStatus('local');
@@ -6347,8 +6485,18 @@
                     field.value = field.value.replace(/\D/g, '').slice(0, 4);
                 }
             });
+
+            // إذا رجع المستخدم من Google Redirect على iPhone، استعد جلسة Firebase وافتح المنظومة.
+            try {
+                await handleGoogleRedirectReturn();
+            } catch (startupError) {
+                console.error('Firebase login startup error:', startupError);
+            }
+
             const initialLoginInput = document.getElementById('login-code-input');
-            if (initialLoginInput) initialLoginInput.focus();
+            if (initialLoginInput && !document.getElementById('login-gate').classList.contains('login-gate-hidden')) {
+                initialLoginInput.focus();
+            }
         };
     </script>
 </body>
