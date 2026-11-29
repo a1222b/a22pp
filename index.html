@@ -10,6 +10,10 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <!-- Google Fonts (Cairo) -->
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+    <!-- Firebase SDK (App + Firestore + Analytics) متوافق مع Chrome و Safari على الآيفون -->
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-analytics-compat.js"></script>
     <script>
         tailwind.config = {
             theme: {
@@ -427,23 +431,16 @@
         </div>
     </div>
 
-    <!-- Login Gate: Google Authentication plus the local 4-digit program code (default 0011). -->
+    <!-- Login Gate: default access code is 0011; only the code is requested. -->
     <div id="login-gate" class="fixed inset-0 z-[100] items-center justify-center p-5 bg-slate-950" role="dialog" aria-modal="true" aria-labelledby="login-gate-title">
         <div class="w-full max-w-sm rounded-[32px] bg-white p-6 shadow-2xl border border-slate-200 text-center">
-            <div class="mx-auto mb-4 w-14 h-14 rounded-2xl bg-slate-900 text-amber-400 flex items-center justify-center text-2xl shadow-lg"><i class="fa-brands fa-google"></i></div>
+            <div class="mx-auto mb-4 w-14 h-14 rounded-2xl bg-slate-900 text-amber-400 flex items-center justify-center text-2xl shadow-lg"><i class="fa-solid fa-lock"></i></div>
             <h2 id="login-gate-title" class="text-lg font-black text-slate-900">تسجيل الدخول</h2>
-            <p class="text-xs text-slate-500 mt-1 mb-5">استخدم حساب Google الخاص بالمدرسة، ثم أدخل رمز البرنامج</p>
+            <p class="text-xs text-slate-500 mt-1 mb-5">أدخل رمز الدخول للمتابعة</p>
             <form onsubmit="event.preventDefault(); attemptLogin();" class="space-y-3">
-                <div class="border-t border-slate-100 pt-3">
-                    <label for="login-code-input" class="block text-[10px] font-bold text-slate-500 mb-2">رمز الدخول المحلي المكوّن من 4 أرقام</label>
-                    <input id="login-code-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" aria-label="رمز الدخول المحلي" placeholder="••••" class="w-full rounded-2xl border-2 border-slate-200 bg-slate-50 px-4 py-3 text-center text-2xl font-black tracking-widest outline-none focus:border-amber-400" dir="ltr" required>
-                </div>
-                <p id="login-error" class="hidden text-[11px] font-bold text-rose-600" role="alert"></p>
-                <button id="login-submit-btn" type="submit" class="w-full rounded-2xl bg-slate-900 text-white py-3 font-black text-sm shadow-lg hover:bg-slate-800 transition-colors flex items-center justify-center gap-2">
-                    <i class="fa-brands fa-google"></i>
-                    <span>تسجيل الدخول باستخدام Google</span>
-                </button>
-                <p class="text-[9px] leading-relaxed text-slate-400">اختر حساب Google المخصص لهذه المدرسة. تُحفظ بيانات كل حساب بشكل مستقل في قاعدة Firestore.</p>
+                <input id="login-code-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="current-password" aria-label="رمز الدخول" placeholder="••••" class="w-full rounded-2xl border-2 border-slate-200 bg-slate-50 px-4 py-3 text-center text-2xl font-black tracking-widest outline-none focus:border-amber-400" dir="ltr" required>
+                <p id="login-error" class="hidden text-[11px] font-bold text-rose-600" role="alert">رمز الدخول غير صحيح، حاول مرة أخرى.</p>
+                <button type="submit" class="w-full rounded-2xl bg-slate-900 text-amber-400 py-3 font-black text-sm shadow-lg hover:bg-slate-800 transition-colors">دخول</button>
             </form>
         </div>
     </div>
@@ -488,11 +485,6 @@
         </div>
         <span id="toast-msg">تمت العملية بنجاح</span>
     </div>
-
-    <!-- Firebase SDK (Compat) for this standalone HTML application -->
-    <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore-compat.js"></script>
 
     <script>
         // --- Central Database State ---
@@ -691,9 +683,13 @@
         let currentLoadedAttendanceStudents = [];
         let activeBehaviorSubTab = 0;
         let activeSettingsSubTab = 'home';
+        let cloudDiagnosticResult = null;
+        let cloudDiagnosticTesting = false;
 
         function normalizeAppState() {
             if (!appState || typeof appState !== 'object') return;
+            delete appState.supabaseConfig;
+            delete appState.googleConfig;
             appState.schoolInfo = {
                 name: "مدرسة النموذجية", university: "", college: "", department: "الإدارة",
                 teacher: "المدرس", subject: "", year: "", logo: "", ...(appState.schoolInfo || {})
@@ -1097,105 +1093,60 @@
             return inp ? inp.value.trim().toLowerCase() : '';
         }
 
-        // --- Firebase Google Authentication + Cloud Firestore sync ---
-        // إعدادات مشروع Smart Teacher Pro المنقولة من Firebase Console.
-        const firebaseConfig = {
+        // --- Firebase Firestore cloud database + local safety cache ---
+        const FIREBASE_CONFIG = {
             apiKey: "AIzaSyDNL3ZXDqlf-TWl065bTvSCz_uMrHZUdEo",
             authDomain: "smart-teacher-pro-b878e.firebaseapp.com",
             projectId: "smart-teacher-pro-b878e",
             storageBucket: "smart-teacher-pro-b878e.firebasestorage.app",
             messagingSenderId: "762570066209",
-            appId: "1:762570066209:web:cb864346b19b6ded961660",
-            measurementId: "G-4184B8WBF9"
+            appId: "1:762570066209:web:d9e9cd5c377d23cb961660",
+            measurementId: "G-KR13G62HT3"
         };
-
-        let firebaseApp = null;
-        let firebaseAuth = null;
+        const FIRESTORE_COLLECTION = 'school_backup';
+        const FIRESTORE_DOC_ID = 'main_data';
+        let firebaseAppInstance = null;
         let firestoreDb = null;
-        let activeFirebaseUser = null;
+        let firebaseAnalyticsInstance = null;
         let cloudReadyForWrites = false;
         let cloudLoadStarted = false;
         let cloudSaveTimer = null;
         let cloudSaveInProgress = false;
         let cloudSavePending = false;
         let lastCloudErrorShown = false;
-        let firebaseDiagnosticsResult = null;
-        let firebaseDiagnosticsTesting = false;
 
-        // كل جزء أصغر بكثير من حد Firestore البالغ 1 MiB للمستند الواحد.
-        const FIRESTORE_CHUNK_BYTES = 250 * 1024;
-        // 20 أجزاء بحجم Base64 تقارب 6.7 MiB، ضمن حد طلب Firestore البالغ 10 MiB.
-        const FIRESTORE_BATCH_SIZE = 20;
-
-        function isFirebaseConfigReady() {
-            return Boolean(firebaseConfig.apiKey &&
-                firebaseConfig.apiKey !== 'YOUR_FIREBASE_API_KEY' &&
-                firebaseConfig.projectId &&
-                firebaseConfig.projectId !== 'YOUR_PROJECT_ID' &&
-                firebaseConfig.appId &&
-                firebaseConfig.appId !== 'YOUR_FIREBASE_APP_ID');
-        }
-
-        function initializeFirebaseServices() {
-            if (!isFirebaseConfigReady()) {
-                throw new Error('أكمل إعداد firebaseConfig داخل الملف أولاً من Firebase Console.');
-            }
-            if (!window.firebase || !firebase.initializeApp || !firebase.firestore || !firebase.auth) {
-                throw new Error('تعذر تحميل مكتبات Firebase. تحقق من اتصال الإنترنت أو تحميل ملفات SDK.');
-            }
-            if (!firebaseApp) {
-                firebaseApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(firebaseConfig);
-                firebaseAuth = firebase.auth();
-                firestoreDb = firebase.firestore();
-                firestoreDb.settings({ ignoreUndefinedProperties: true });
-            }
-            return { app: firebaseApp, auth: firebaseAuth, db: firestoreDb };
-        }
-
-        function getFirebaseUserStorageKey(uid) {
-            return `sp_academic_local_data_${String(uid || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-        }
-
-        function loadLocalStateForFirebaseUser(uid) {
-            let loadedValidCache = false;
+        function initFirebaseFirestoreClient() {
+            if (firestoreDb) return firestoreDb;
+            if (typeof firebase === 'undefined') return null;
             try {
-                let cached = localStorage.getItem(getFirebaseUserStorageKey(uid));
-                // ترحيل النسخة المحلية القديمة مرة واحدة لأول حساب يسجل الدخول على هذا المتصفح.
-                if (!cached) {
-                    const legacyCache = localStorage.getItem('sp_academic_local_data');
-                    if (legacyCache) {
-                        cached = legacyCache;
-                        localStorage.setItem(getFirebaseUserStorageKey(uid), legacyCache);
-                        localStorage.removeItem('sp_academic_local_data');
+                firebaseAppInstance = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
+                firestoreDb = firebase.firestore();
+                // إعدادات تضمن استقرار الاتصال على متصفح Safari في الآيفون وشبكات الهاتف
+                try {
+                    firestoreDb.settings({
+                        experimentalAutoDetectLongPolling: true,
+                        merge: true
+                    });
+                } catch (settingsErr) {
+                    console.warn('Firestore settings warning:', settingsErr);
+                }
+                // تفعيل Analytics بأمان في البيئات المدعومة فقط (HTTP/HTTPS)
+                if (!firebaseAnalyticsInstance && typeof firebase.analytics === 'function' && /^https?:$/i.test(window.location.protocol)) {
+                    try {
+                        firebaseAnalyticsInstance = firebase.analytics(firebaseAppInstance);
+                    } catch (analyticsErr) {
+                        console.warn('Firebase Analytics skipped:', analyticsErr);
                     }
                 }
-                if (cached) {
-                    const parsed = JSON.parse(cached);
-                    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.students) && Array.isArray(parsed.classes)) {
-                        appState = parsed;
-                        normalizeAppState();
-                        loadedValidCache = true;
-                    }
-                }
-            } catch (error) {
-                console.warn('Firebase user local cache read error:', error);
-                showToast('تعذر قراءة النسخة المحلية لهذا الحساب', 'error');
+                return firestoreDb;
+            } catch (initError) {
+                console.error('Firebase initialization failed:', initError);
+                return null;
             }
-            // الحساب الجديد بلا نسخة محلية يبدأ ببيانات فارغة بدلاً من سجلات العرض المضمّنة بالملف.
-            if (!loadedValidCache) {
-                appState.classes = [];
-                appState.students = [];
-                appState.subjectCatalog = [];
-                appState.subjects = [];
-                appState.schedule = [];
-                appState.attendanceRecord = {};
-                appState.savedSessions = [];
-                appState.notes = [];
-                appState.calendarReminders = [];
-                appState.participationRecords = [];
-                appState.gradeMonth3Settings = {};
-                normalizeAppState();
-            }
+        }
+
+        function sanitizeForFirestore(value) {
+            return JSON.parse(JSON.stringify(value, (k, v) => (v === undefined ? null : v)));
         }
 
         function setCloudStatus(state) {
@@ -1206,7 +1157,7 @@
             const styles = {
                 loading: { text: 'اتصال...', badge: 'bg-sky-500/15 border-sky-500/30 text-sky-300', dot: 'bg-sky-400' },
                 saving: { text: 'حفظ سحابي...', badge: 'bg-amber-500/15 border-amber-500/30 text-amber-300', dot: 'bg-amber-400' },
-                connected: { text: 'Firestore متصل', badge: 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300', dot: 'bg-emerald-400' },
+                connected: { text: 'سحابي متصل', badge: 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300', dot: 'bg-emerald-400' },
                 local: { text: 'غير متصل • محلي', badge: 'bg-slate-500/15 border-slate-500/30 text-slate-300', dot: 'bg-slate-400' },
                 error: { text: 'خطأ سحابي', badge: 'bg-rose-500/15 border-rose-500/30 text-rose-300', dot: 'bg-rose-400' }
             };
@@ -1220,13 +1171,15 @@
         }
 
         function getSafeAppStateSnapshot() {
-            return JSON.parse(JSON.stringify(appState));
+            const safeState = JSON.parse(JSON.stringify(appState));
+            delete safeState.supabaseConfig;
+            delete safeState.googleConfig;
+            return safeState;
         }
 
         function persistLocalStateOnly() {
             try {
-                if (!activeFirebaseUser || !activeFirebaseUser.uid) return false;
-                localStorage.setItem(getFirebaseUserStorageKey(activeFirebaseUser.uid), JSON.stringify(getSafeAppStateSnapshot()));
+                localStorage.setItem('sp_academic_local_data', JSON.stringify(getSafeAppStateSnapshot()));
                 return true;
             } catch (storageError) {
                 console.warn('Local storage save error:', storageError);
@@ -1237,121 +1190,9 @@
 
         function persistLocalState() {
             const savedLocally = persistLocalStateOnly();
-            // لا تكتب إلى Firestore قبل اكتمال قراءة بيانات حساب المدرسة.
+            // لا تكتب إلى السحابة قبل اكتمال قراءة السجل الحالي، لتجنب استبدال بيانات قديمة عند بدء التشغيل.
             if (savedLocally && cloudReadyForWrites) queueCloudSave();
             return savedLocally;
-        }
-
-        function getFirebaseRootDocument() {
-            if (!activeFirebaseUser || !activeFirebaseUser.uid || !firestoreDb) {
-                throw new Error('يجب تسجيل الدخول إلى حساب Firebase أولاً.');
-            }
-            return firestoreDb.collection('schools').doc(activeFirebaseUser.uid)
-                .collection('appData').doc('current');
-        }
-
-        function bytesToBase64(bytes) {
-            let binary = '';
-            const blockSize = 0x8000;
-            for (let offset = 0; offset < bytes.length; offset += blockSize) {
-                const slice = bytes.subarray(offset, Math.min(offset + blockSize, bytes.length));
-                binary += String.fromCharCode(...slice);
-            }
-            return btoa(binary);
-        }
-
-        function base64ToBytes(base64) {
-            const binary = atob(base64);
-            const bytes = new Uint8Array(binary.length);
-            for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-            return bytes;
-        }
-
-        async function readFirebaseSnapshot(rootRef, metadata) {
-            if (!metadata || !metadata.revision || !Number.isInteger(Number(metadata.chunkCount))) {
-                throw new Error('بيانات Firestore الوصفية غير مكتملة.');
-            }
-            const chunksSnapshot = await rootRef.collection('chunks')
-                .where('revision', '==', metadata.revision).get();
-            const expectedCount = Number(metadata.chunkCount);
-            if (chunksSnapshot.size !== expectedCount) {
-                throw new Error(`عدد أجزاء البيانات غير مكتمل (${chunksSnapshot.size}/${expectedCount}).`);
-            }
-            const totalBytes = Number(metadata.byteLength) || 0;
-            const combined = new Uint8Array(totalBytes);
-            let offset = 0;
-            const orderedChunkDocs = chunksSnapshot.docs.slice().sort((a, b) =>
-                Number(a.data().index) - Number(b.data().index));
-            orderedChunkDocs.forEach(doc => {
-                const part = doc.data();
-                const bytes = base64ToBytes(part.content || '');
-                combined.set(bytes, offset);
-                offset += bytes.length;
-            });
-            if (offset !== totalBytes) throw new Error('حجم البيانات المسترجعة لا يطابق الحجم المسجل.');
-            const decoded = new TextDecoder('utf-8').decode(combined);
-            const state = JSON.parse(decoded);
-            if (!state || typeof state !== 'object' || !Array.isArray(state.students) || !Array.isArray(state.classes)) {
-                throw new Error('بنية بيانات المدرسة في Firestore غير صالحة.');
-            }
-            return state;
-        }
-
-        async function deleteFirebaseRevisionChunks(rootRef, revision) {
-            if (!revision) return;
-            const oldChunks = await rootRef.collection('chunks').where('revision', '==', revision).get();
-            const docs = oldChunks.docs;
-            for (let offset = 0; offset < docs.length; offset += FIRESTORE_BATCH_SIZE) {
-                const batch = firestoreDb.batch();
-                docs.slice(offset, offset + FIRESTORE_BATCH_SIZE).forEach(doc => batch.delete(doc.ref));
-                await batch.commit();
-            }
-        }
-
-        async function writeFirebaseSnapshot() {
-            if (!cloudReadyForWrites || !activeFirebaseUser) return;
-            const rootRef = getFirebaseRootDocument();
-            const oldMetaSnapshot = await rootRef.get();
-            const oldRevision = oldMetaSnapshot.exists ? oldMetaSnapshot.data().revision : null;
-            const json = JSON.stringify(getSafeAppStateSnapshot());
-            const allBytes = new TextEncoder().encode(json);
-            const revision = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-            const chunks = [];
-            for (let offset = 0; offset < allBytes.length; offset += FIRESTORE_CHUNK_BYTES) {
-                chunks.push(allBytes.subarray(offset, Math.min(offset + FIRESTORE_CHUNK_BYTES, allBytes.length)));
-            }
-            if (!chunks.length) chunks.push(new Uint8Array(0));
-
-            // ارفع الأجزاء أولاً، ثم حدّث مستند المؤشر أخيراً حتى لا يقرأ المستخدم نسخة غير مكتملة.
-            for (let offset = 0; offset < chunks.length; offset += FIRESTORE_BATCH_SIZE) {
-                const batch = firestoreDb.batch();
-                chunks.slice(offset, offset + FIRESTORE_BATCH_SIZE).forEach((bytes, localIndex) => {
-                    const index = offset + localIndex;
-                    const chunkId = `${revision}_${String(index).padStart(6, '0')}`;
-                    const chunkRef = rootRef.collection('chunks').doc(chunkId);
-                    batch.set(chunkRef, {
-                        revision,
-                        index,
-                        content: bytesToBase64(bytes),
-                        byteLength: bytes.length
-                    });
-                });
-                await batch.commit();
-            }
-
-            await rootRef.set({
-                schemaVersion: 1,
-                revision,
-                chunkCount: chunks.length,
-                byteLength: allBytes.length,
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-            }, { merge: true });
-
-            // تنظيف الإصدار السابق بعد نجاح تحديث المؤشر؛ فشل التنظيف لا يعني فشل حفظ النسخة الجديدة.
-            if (oldRevision && oldRevision !== revision) {
-                deleteFirebaseRevisionChunks(rootRef, oldRevision).catch(error =>
-                    console.warn('Old Firestore chunk cleanup warning:', error));
-            }
         }
 
         async function initializeFirebaseCloudSync() {
@@ -1359,11 +1200,22 @@
             cloudLoadStarted = true;
             setCloudStatus('loading');
             try {
-                const rootRef = getFirebaseRootDocument();
-                const snapshot = await rootRef.get();
-                if (snapshot.exists) {
-                    const remoteState = await readFirebaseSnapshot(rootRef, snapshot.data());
+                const db = initFirebaseFirestoreClient();
+                if (!db) throw new Error('تعذر تهيئة مكتبة Firebase Firestore');
+
+                const docRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
+                // محاولة الجلب من الخادم أولاً لضمان أحدث البيانات بين Chrome و Safari
+                const docSnap = await docRef.get({ source: 'server' }).catch(() => docRef.get());
+
+                if (docSnap && docSnap.exists) {
+                    const row = docSnap.data() || {};
+                    const remoteState = row.data;
+                    if (!remoteState || typeof remoteState !== 'object' || !Array.isArray(remoteState.students) || !Array.isArray(remoteState.classes)) {
+                        throw new Error('سجل main_data موجود في Firestore لكن بنية البيانات غير صالحة');
+                    }
                     appState = remoteState;
+                    delete appState.supabaseConfig;
+                    delete appState.googleConfig;
                     normalizeAppState();
                     persistLocalStateOnly();
                     updateStatsBar();
@@ -1371,7 +1223,7 @@
                     cloudReadyForWrites = true;
                     setCloudStatus('connected');
                 } else {
-                    // أول تسجيل دخول لهذا الحساب: ارفع النسخة المحلية/الابتدائية كبياناته الأولى.
+                    // لا يوجد سجل بعد: احتفظ بالبيانات المحلية/الافتراضية وارفعها كنسخة أولى.
                     cloudReadyForWrites = true;
                     persistLocalStateOnly();
                     queueCloudSave(0);
@@ -1379,10 +1231,9 @@
             } catch (cloudError) {
                 console.error('Firebase initial connection failed:', cloudError);
                 cloudReadyForWrites = false;
-                setCloudStatus('error');
+                setCloudStatus('local');
                 lastCloudErrorShown = true;
-                showToast('تعذر تحميل البيانات من Firestore؛ تحقق من إعداد Firebase وقواعد الأمان', 'error');
-                // يظل البرنامج قابلاً للاستخدام بالنسخة المحلية، وتُحاول المزامنة بعد معالجة سبب الخطأ.
+                // تبقى المنظومة قابلة للاستخدام عبر النسخة المحلية إذا تعذر الاتصال.
             }
         }
 
@@ -1397,7 +1248,7 @@
         }
 
         async function saveStateToFirebase() {
-            if (!cloudReadyForWrites || !activeFirebaseUser) return;
+            if (!cloudReadyForWrites) return;
             if (cloudSaveInProgress) {
                 cloudSavePending = true;
                 return;
@@ -1405,19 +1256,44 @@
             cloudSaveInProgress = true;
             cloudSavePending = false;
             try {
-                await writeFirebaseSnapshot();
+                const db = initFirebaseFirestoreClient();
+                if (!db) throw new Error('قاعدة بيانات Firebase غير مهيأة');
+
+                const docRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
+                await docRef.set({
+                    id: FIRESTORE_DOC_ID,
+                    data: sanitizeForFirestore(getSafeAppStateSnapshot()),
+                    updated_at: new Date().toISOString()
+                }, { merge: true });
+
                 setCloudStatus('connected');
                 lastCloudErrorShown = false;
             } catch (cloudError) {
                 console.error('Firebase cloud save failed:', cloudError);
                 setCloudStatus('error');
                 lastCloudErrorShown = true;
-                showToast('فشل حفظ البيانات في Firestore؛ النسخة المحلية ما زالت محفوظة', 'error');
+                // نسخة localStorage تبقى محفوظة حتى إن فشل رفع التغييرات.
             } finally {
                 cloudSaveInProgress = false;
                 if (cloudSavePending && cloudReadyForWrites) queueCloudSave(0);
             }
         }
+
+        // رفع التعديلات المعلقة فوراً عند إغلاق الصفحة أو تبديل التطبيق في Safari على الآيفون
+        window.addEventListener('pagehide', () => {
+            if (cloudSaveTimer && cloudReadyForWrites) {
+                clearTimeout(cloudSaveTimer);
+                cloudSaveTimer = null;
+                saveStateToFirebase();
+            }
+        });
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden' && cloudSaveTimer && cloudReadyForWrites) {
+                clearTimeout(cloudSaveTimer);
+                cloudSaveTimer = null;
+                saveStateToFirebase();
+            }
+        });
 
         function downloadLocalBackupJSON() {
             const safeState = getSafeAppStateSnapshot();
@@ -1448,7 +1324,9 @@
                         return;
                     }
                     appState = restored;
-                                    normalizeAppState();
+                    delete appState.supabaseConfig;
+                    delete appState.googleConfig;
+                    normalizeAppState();
                     persistLocalState();
                     updateStatsBar();
                     renderContent();
@@ -1665,7 +1543,7 @@
             container.innerHTML = html;
         }
 
-        // --- Firestore cloud diagnostics (read-only; does not modify cloud data) ---
+        // --- Firebase Firestore cloud diagnostics (read-only; does not modify cloud data) ---
         function formatCloudDataSize(bytes) {
             const value = Math.max(0, Number(bytes) || 0);
             if (value < 1024) return `${value.toLocaleString('en-US')} بايت`;
@@ -1694,19 +1572,18 @@
         }
 
         function renderFirebaseDiagnosticsTab(container) {
-            const result = firebaseDiagnosticsResult;
+            const result = cloudDiagnosticResult;
             const localBytes = getLocalSnapshotSizeBytes();
-            const initialStatus = firebaseDiagnosticsTesting
+            const initialStatus = cloudDiagnosticTesting
                 ? '<span class="text-sky-700">جارٍ فحص الاتصال...</span>'
                 : result && result.ok
-                    ? '<span class="text-emerald-700">تم الاتصال بخدمة Firestore</span>'
+                    ? '<span class="text-emerald-700">تم الاتصال بخدمة Firebase Firestore</span>'
                     : result && !result.ok
                         ? '<span class="text-rose-700">تعذر تأكيد الاتصال</span>'
                         : '<span class="text-slate-600">لم يتم إجراء الفحص بعد</span>';
             const remoteSize = result && result.ok && result.hasRow ? formatCloudDataSize(result.bytes) : (result && result.ok ? '0 بايت' : '—');
             const lastChecked = result && result.checkedAt ? new Date(result.checkedAt).toLocaleString('ar-IQ') : '—';
             const lastUpdated = result && result.updatedAt ? new Date(result.updatedAt).toLocaleString('ar-IQ') : '—';
-            const userPath = activeFirebaseUser ? `schools/${activeFirebaseUser.uid}/appData/current` : '—';
 
             container.innerHTML = `
                 <div class="space-y-3.5">
@@ -1726,21 +1603,21 @@
                             </div>
                         </div>
                         <div class="text-[11px] font-bold text-slate-100" id="cloud-diagnostic-status">${initialStatus}</div>
-                        <p class="text-[9px] text-slate-300 mt-2 break-all">${escapeHtml(userPath)}</p>
+                        <p class="text-[9px] text-slate-300 mt-2 break-all">Project ID: ${escapeHtml(FIREBASE_CONFIG.projectId)}</p>
                     </div>
 
                     <div class="bg-white rounded-3xl p-3.5 shadow-sm border border-slate-200/80 space-y-3">
                         <div class="flex items-center justify-between gap-2">
                             <div>
                                 <h4 class="font-black text-xs text-slate-800">حجم البيانات المخزنة سحابياً</h4>
-                                <p class="text-[9px] text-slate-400 mt-0.5">مستند بيانات المدرسة والأجزاء التابعة له</p>
+                                <p class="text-[9px] text-slate-400 mt-0.5">المستند: ${escapeHtml(FIRESTORE_COLLECTION)} / ${escapeHtml(FIRESTORE_DOC_ID)}</p>
                             </div>
                             <i class="fa-solid fa-database text-sky-600 text-lg"></i>
                         </div>
                         <div class="rounded-2xl bg-slate-50 border border-slate-100 p-3">
-                            <div class="text-[9px] text-slate-500 font-bold">الحجم المسجل للبيانات (JSON UTF-8)</div>
+                            <div class="text-[9px] text-slate-500 font-bold">حجم حقل البيانات السحابي (JSON)</div>
                             <div id="cloud-diagnostic-remote-size" class="text-xl font-black text-slate-900 mt-1" dir="auto">${remoteSize}</div>
-                            <div id="cloud-diagnostic-row-state" class="text-[9px] text-slate-500 mt-1">${result && result.ok ? (result.hasRow ? `عدد الأجزاء: ${result.chunkCount}` : 'لا توجد نسخة محفوظة لهذا الحساب بعد') : 'بانتظار نتيجة الفحص'}</div>
+                            <div id="cloud-diagnostic-row-state" class="text-[9px] text-slate-500 mt-1">${result && result.ok ? (result.hasRow ? 'تم العثور على مستند البيانات' : 'لم يظهر مستند main_data في Firestore بعد') : 'بانتظار نتيجة الفحص'}</div>
                         </div>
                         <div class="grid grid-cols-2 gap-2">
                             <div class="rounded-2xl border border-slate-100 p-2.5">
@@ -1754,28 +1631,28 @@
                         </div>
                         <div class="space-y-1 text-[9px] text-slate-500">
                             <div class="flex justify-between gap-2"><span>آخر فحص:</span><span id="cloud-diagnostic-checked" class="font-bold text-slate-700">${escapeHtml(lastChecked)}</span></div>
-                            <div class="flex justify-between gap-2"><span>آخر تحديث:</span><span id="cloud-diagnostic-updated" class="font-bold text-slate-700">${escapeHtml(lastUpdated)}</span></div>
+                            <div class="flex justify-between gap-2"><span>آخر تحديث للسجل:</span><span id="cloud-diagnostic-updated" class="font-bold text-slate-700">${escapeHtml(lastUpdated)}</span></div>
                         </div>
                         <div id="cloud-diagnostic-error" class="${result && !result.ok ? '' : 'hidden'} rounded-xl bg-rose-50 border border-rose-100 p-2 text-[9px] leading-relaxed text-rose-700">${result && !result.ok ? escapeHtml(result.message || 'تعذر الاتصال') : ''}</div>
-                        <button id="cloud-diagnostic-run" type="button" onclick="runFirebaseDiagnostics()" ${firebaseDiagnosticsTesting ? 'disabled' : ''} class="w-full rounded-2xl bg-slate-900 text-amber-400 py-3 font-black text-xs shadow-lg hover:bg-slate-800 transition-all disabled:opacity-60">
+                        <button id="cloud-diagnostic-run" type="button" onclick="runFirebaseDiagnostics()" ${cloudDiagnosticTesting ? 'disabled' : ''} class="w-full rounded-2xl bg-slate-900 text-amber-400 py-3 font-black text-xs shadow-lg hover:bg-slate-800 transition-all disabled:opacity-60">
                             <i class="fa-solid fa-rotate ml-1"></i> فحص الاتصال وتحديث القياس
                         </button>
                     </div>
 
                     <div class="bg-amber-50 border border-amber-100 rounded-2xl p-3 text-[9px] leading-relaxed text-amber-900">
                         <div class="font-black mb-1"><i class="fa-solid fa-circle-info ml-1"></i>ملاحظة حول القياس</div>
-                        يعرض القياس حجم JSON الأصلي قبل تقسيمه إلى أجزاء؛ وقد يكون حجم التخزين الفعلي أكبر قليلاً بسبب ترميز Base64 وبيانات المستندات. فحص القراءة لا يختبر الكتابة؛ تظهر أخطاء الصلاحيات عند محاولة الحفظ.
+                        يحسب القياس حجم محتوى حقل data للمستند main_data بصيغة JSON UTF-8 فقط في Firebase Firestore. نجاح هذا الفحص يؤكد الوصول إلى قاعدة البيانات السحابية؛ أما صلاحية الكتابة فتُحدَّد بقواعد الأمان (Firestore Security Rules) وتظهر عند حفظ البيانات.
                     </div>
                 </div>`;
         }
 
         async function runFirebaseDiagnostics() {
-            if (firebaseDiagnosticsTesting) return;
-            firebaseDiagnosticsTesting = true;
+            if (cloudDiagnosticTesting) return;
+            cloudDiagnosticTesting = true;
             const statusEl = document.getElementById('cloud-diagnostic-status');
             const runButton = document.getElementById('cloud-diagnostic-run');
             const errorEl = document.getElementById('cloud-diagnostic-error');
-            if (statusEl) statusEl.innerHTML = '<span class="text-sky-700">جارٍ فحص الاتصال وقراءة بيانات الحساب...</span>';
+            if (statusEl) statusEl.innerHTML = '<span class="text-sky-700">جارٍ فحص الاتصال وقراءة مستند البيانات...</span>';
             if (runButton) {
                 runButton.disabled = true;
                 runButton.innerHTML = '<i class="fa-solid fa-spinner fa-spin ml-1"></i> جارٍ الفحص...';
@@ -1784,40 +1661,37 @@
 
             const startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
             try {
-                const rootRef = getFirebaseRootDocument();
-                const snapshot = await rootRef.get({ source: 'server' });
-                const metadata = snapshot.exists ? snapshot.data() : null;
+                const db = initFirebaseFirestoreClient();
+                if (!db) throw new Error('تعذر تهيئة عميل Firebase Firestore.');
+
+                const docRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
+                const docSnap = await docRef.get({ source: 'server' });
+                const row = docSnap && docSnap.exists ? docSnap.data() : null;
+                const hasRow = Boolean(row && row.data && typeof row.data === 'object');
+                const bytes = hasRow ? new Blob([JSON.stringify(row.data)]).size : 0;
                 const endedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-                let updatedAt = null;
-                if (metadata && metadata.updatedAt) {
-                    updatedAt = typeof metadata.updatedAt.toDate === 'function'
-                        ? metadata.updatedAt.toDate().toISOString()
-                        : new Date(metadata.updatedAt).toISOString();
-                }
-                firebaseDiagnosticsResult = {
+                cloudDiagnosticResult = {
                     ok: true,
-                    hasRow: Boolean(metadata && metadata.revision),
-                    bytes: metadata ? Number(metadata.byteLength) || 0 : 0,
-                    chunkCount: metadata ? Number(metadata.chunkCount) || 0 : 0,
+                    hasRow,
+                    bytes,
                     durationMs: Math.max(0, Math.round(endedAt - startedAt)),
-                    updatedAt,
+                    updatedAt: row && row.updated_at ? row.updated_at : null,
                     checkedAt: new Date().toISOString(),
                     message: ''
                 };
-                updateFirebaseDiagnosticsResultUI();
+                updateCloudDiagnosticsResultUI();
             } catch (error) {
-                console.error('Firestore diagnostics failed:', error);
-                firebaseDiagnosticsResult = {
+                console.error('Firebase diagnostics failed:', error);
+                cloudDiagnosticResult = {
                     ok: false,
                     hasRow: false,
                     bytes: 0,
-                    chunkCount: 0,
                     checkedAt: new Date().toISOString(),
                     message: error && error.message ? error.message : 'تعذر الاتصال بخدمة Firebase Firestore.'
                 };
-                updateFirebaseDiagnosticsResultUI();
+                updateCloudDiagnosticsResultUI();
             } finally {
-                firebaseDiagnosticsTesting = false;
+                cloudDiagnosticTesting = false;
                 const button = document.getElementById('cloud-diagnostic-run');
                 if (button) {
                     button.disabled = false;
@@ -1826,8 +1700,8 @@
             }
         }
 
-        function updateFirebaseDiagnosticsResultUI() {
-            const result = firebaseDiagnosticsResult;
+        function updateCloudDiagnosticsResultUI() {
+            const result = cloudDiagnosticResult;
             const statusEl = document.getElementById('cloud-diagnostic-status');
             const sizeEl = document.getElementById('cloud-diagnostic-remote-size');
             const rowEl = document.getElementById('cloud-diagnostic-row-state');
@@ -1838,17 +1712,17 @@
 
             if (statusEl) statusEl.innerHTML = result && result.ok
                 ? '<span class="text-emerald-700"><i class="fa-solid fa-circle-check ml-1"></i>تم الاتصال بخدمة Firebase Firestore بنجاح</span>'
-                : '<span class="text-rose-700"><i class="fa-solid fa-circle-xmark ml-1"></i>فشل الاتصال أو قراءة بيانات الحساب</span>';
+                : `<span class="text-rose-700"><i class="fa-solid fa-circle-xmark ml-1"></i>فشل الاتصال أو قراءة المستند</span>`;
             if (sizeEl) sizeEl.textContent = result && result.ok && result.hasRow ? formatCloudDataSize(result.bytes) : (result && result.ok ? '0 بايت' : '—');
             if (rowEl) rowEl.textContent = result && result.ok
-                ? (result.hasRow ? `تم العثور على بيانات الحساب — ${result.chunkCount} جزء / ${Number(result.bytes).toLocaleString('en-US')} بايت` : 'لا توجد بيانات سحابية لهذا الحساب حتى الآن')
-                : 'لم تكتمل قراءة بيانات Firestore';
+                ? (result.hasRow ? `تم العثور على مستند ${FIRESTORE_DOC_ID} — ${Number(result.bytes).toLocaleString('en-US')} بايت` : 'نجح اتصال Firebase، لكن لم يظهر المستند بعد؛ سيتم إنشاؤه عند أول حفظ')
+                : 'لم تكتمل قراءة مستند البيانات';
             if (latencyEl) latencyEl.textContent = result && result.ok ? `${result.durationMs} مللي ثانية` : '—';
             if (checkedEl) checkedEl.textContent = result && result.checkedAt ? new Date(result.checkedAt).toLocaleString('ar-IQ') : '—';
             if (updatedEl) updatedEl.textContent = result && result.updatedAt ? new Date(result.updatedAt).toLocaleString('ar-IQ') : '—';
             if (errorEl) {
                 if (result && !result.ok) {
-                    errorEl.textContent = `تفاصيل الفحص: ${result.message}. تحقق من إعداد Firebase Authentication وقواعد Firestore واتصال الإنترنت.`;
+                    errorEl.textContent = `تفاصيل الفحص: ${result.message}. تحقق من تفعيل Cloud Firestore وقواعد الأمان (Security Rules) واتصال الإنترنت.`;
                     errorEl.classList.remove('hidden');
                 } else {
                     errorEl.textContent = '';
@@ -1913,7 +1787,7 @@
                                 <div class="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center text-sm"><i class="fa-solid fa-cloud-arrow-up"></i></div>
                                 <div>
                                     <h4 class="font-bold text-xs text-slate-800">الربط السحابي وحجم البيانات</h4>
-                                    <p class="text-[10px] text-slate-400">فحص اتصال Firebase Firestore وقياس حجم البيانات السحابية</p>
+                                    <p class="text-[10px] text-slate-400">فحص اتصال Firebase وقياس حجم السجل السحابي</p>
                                 </div>
                             </div>
                             <i class="fa-solid fa-chevron-left text-xs text-slate-300"></i>
@@ -6262,222 +6136,48 @@
         }
 
         let loginReminderIntervalId = null;
-        let firebaseLoginCompleting = false;
-        const FIREBASE_GOOGLE_REDIRECT_PENDING_KEY = 'sp_firebase_google_redirect_pending_v1';
 
-        // Safari على iPhone/iPad يمنع أو يتعامل بصورة غير مستقرة مع نوافذ OAuth المنبثقة.
-        // تشمل الدالة متصفحات iOS الأخرى وiPadOS الذي يعرّف نفسه أحياناً كجهاز Mac.
-        function isIOSBrowser() {
-            const ua = String(navigator.userAgent || '');
-            const platform = String(navigator.platform || '');
-            return /iPhone|iPad|iPod/i.test(ua) ||
-                (platform === 'MacIntel' && Number(navigator.maxTouchPoints || 0) > 1);
-        }
-
-        function setGoogleRedirectPending() {
-            const stamp = String(Date.now());
-            let stored = false;
-            try { sessionStorage.setItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY, stamp); stored = true; } catch (e) {}
-            // احتياط للأجهزة التي تمنع sessionStorage؛ تبقى القيمة مؤقتة وتُحذف بعد الاستعادة.
-            if (!stored) {
-                try { localStorage.setItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY, stamp); stored = true; } catch (e) {}
-            }
-            if (!stored) throw new Error('تعذر حفظ حالة تسجيل الدخول على هذا المتصفح. أوقف التصفح الخاص أو اسمح بتخزين بيانات الموقع ثم أعد المحاولة.');
-        }
-
-        function getGoogleRedirectPending() {
-            let stamp = null;
-            try { stamp = sessionStorage.getItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
-            if (!stamp) {
-                try { stamp = localStorage.getItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
-            }
-            const startedAt = Number(stamp);
-            if (!Number.isFinite(startedAt) || startedAt <= 0) return false;
-            // لا نسمح بإعادة استعمال حالة تحويل قديمة بعد نصف ساعة.
-            if (Date.now() - startedAt > 30 * 60 * 1000) {
-                clearGoogleRedirectPending();
-                return false;
-            }
-            return true;
-        }
-
-        function clearGoogleRedirectPending() {
-            try { sessionStorage.removeItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
-            try { localStorage.removeItem(FIREBASE_GOOGLE_REDIRECT_PENDING_KEY); } catch (e) {}
-        }
-
-        function getGoogleLoginErrorMessage(loginError) {
-            const code = loginError && loginError.code ? loginError.code : '';
-            if (String(loginError && loginError.message || '').includes('أكمل إعداد firebaseConfig')) return loginError.message;
-            if (String(loginError && loginError.message || '').includes('تعذر حفظ حالة تسجيل الدخول')) return loginError.message;
-            if (code === 'auth/operation-not-allowed') return 'تسجيل الدخول بواسطة Google غير مفعّل. فعّله من Firebase Authentication ثم Sign-in method.';
-            if (code === 'auth/unauthorized-domain') return 'نطاق الموقع غير معتمد. أضف نطاق موقعك إلى Authorized domains في إعدادات Firebase Authentication.';
-            if (code === 'auth/popup-blocked') return 'المتصفح منع نافذة Google. على iPhone أعد المحاولة باستخدام Safari المحدث، وتأكد من السماح بالتخزين للموقع.';
-            if (code === 'auth/popup-closed-by-user') return 'أُغلقت نافذة Google قبل إكمال تسجيل الدخول.';
-            if (code === 'auth/cancelled-popup-request') return 'توجد نافذة تسجيل دخول أخرى قيد الفتح؛ أغلقها ثم أعد المحاولة.';
-            if (code === 'auth/redirect-cancelled-by-user') return 'تم إلغاء تسجيل الدخول قبل اكتماله. اضغط تسجيل الدخول باستخدام Google وحاول مجدداً.';
-            if (code === 'auth/redirect-operation-pending') return 'توجد عملية تحويل لتسجيل Google قيد التنفيذ. حدّث الصفحة ثم حاول مجدداً.';
-            if (code === 'auth/network-request-failed') return 'تعذر الاتصال بالإنترنت أثناء تسجيل الدخول.';
-            if (code === 'auth/too-many-requests') return 'محاولات كثيرة؛ انتظر قليلاً ثم أعد المحاولة.';
-            if (code === 'auth/account-exists-with-different-credential') return 'هذا البريد مرتبط بطريقة دخول أخرى في Firebase. راجع مسؤول النظام.';
-            return 'تعذر تسجيل الدخول باستخدام Google. تحقق من إعدادات Firebase والإنترنت ثم حاول مجدداً.';
-        }
-
-        async function completeFirebaseGoogleLogin(user) {
-            if (firebaseLoginCompleting) return;
-            if (!user || !user.uid) throw new Error('لم يرجع تسجيل Google حساباً صالحاً.');
-            firebaseLoginCompleting = true;
-            try {
-                activeFirebaseUser = user;
-                cloudReadyForWrites = false;
-                cloudLoadStarted = false;
-                cloudSavePending = false;
-                loadLocalStateForFirebaseUser(activeFirebaseUser.uid);
-
+        function attemptLogin() {
+            const input = document.getElementById('login-code-input');
+            const error = document.getElementById('login-error');
+            const entered = String(input ? input.value : '').trim();
+            if (entered === getStoredLoginCode()) {
                 document.body.classList.remove('app-locked');
                 const gate = document.getElementById('login-gate');
                 if (gate) gate.classList.add('login-gate-hidden');
-                const pinInput = document.getElementById('login-code-input');
-                if (pinInput) pinInput.value = '';
-                normalizeAppState();
-                updateStatsBar();
-                switchTab(1);
-
-                // لا تبدأ المزامنة إلا بعد نجاح Google واستعادة بيانات الحساب نفسه.
-                await initializeFirebaseCloudSync();
+                if (error) error.classList.add('hidden');
+                if (input) input.value = '';
+                // Start calendar reminder checks only after the application is unlocked.
                 checkDueCalendarReminders();
                 if (!loginReminderIntervalId) loginReminderIntervalId = window.setInterval(checkDueCalendarReminders, 15000);
-            } finally {
-                firebaseLoginCompleting = false;
-            }
-        }
-
-        async function handleGoogleRedirectReturn() {
-            if (!getGoogleRedirectPending()) return;
-            const error = document.getElementById('login-error');
-            const button = document.getElementById('login-submit-btn');
-            if (button) {
-                button.disabled = true;
-                button.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>جارٍ استكمال تسجيل Google...</span>';
-            }
-            if (error) error.classList.add('hidden');
-            try {
-                const services = initializeFirebaseServices();
-                services.auth.languageCode = 'ar';
-                // getRedirectResult يلتقط نتيجة Google بعد رجوع Safari إلى الموقع.
-                const result = await services.auth.getRedirectResult();
-                let user = result && result.user ? result.user : services.auth.currentUser;
-
-                // بعض إصدارات Safari تعيد currentUser بعد نتيجة التحويل بقليل؛ انتظر حدث التهيئة مرة واحدة.
-                if (!user) {
-                    user = await new Promise(resolve => {
-                        let unsubscribe = null;
-                        let settled = false;
-                        const finish = value => {
-                            if (settled) return;
-                            settled = true;
-                            if (unsubscribe) unsubscribe();
-                            resolve(value || null);
-                        };
-                        const timeoutId = window.setTimeout(() => finish(null), 10000);
-                        unsubscribe = services.auth.onAuthStateChanged(value => {
-                            window.clearTimeout(timeoutId);
-                            finish(value);
-                        }, () => {
-                            window.clearTimeout(timeoutId);
-                            finish(null);
-                        });
-                        // onAuthStateChanged قد يستدعي callback مباشرة في بعض البيئات؛ ألغِ الاشتراك حتى في هذه الحالة.
-                        if (settled && unsubscribe) unsubscribe();
-                    });
-                }
-
-                if (!user || !user.uid) {
-                    clearGoogleRedirectPending();
-                    throw new Error('لم تكتمل إعادة تسجيل الدخول من Google. تأكد من السماح بملفات تعريف الارتباط وبيانات الموقع في Safari ثم حاول مجدداً.');
-                }
-
-                clearGoogleRedirectPending();
-                await completeFirebaseGoogleLogin(user);
-            } catch (redirectError) {
-                console.error('Firebase Google redirect return failed:', redirectError);
-                clearGoogleRedirectPending();
-                if (error) {
-                    error.textContent = getGoogleLoginErrorMessage(redirectError);
-                    error.classList.remove('hidden');
-                }
-                document.body.classList.add('app-locked');
-            } finally {
-                if (button) {
-                    button.disabled = false;
-                    button.innerHTML = '<i class="fa-brands fa-google"></i><span>تسجيل الدخول باستخدام Google</span>';
-                }
-            }
-        }
-
-        async function attemptLogin() {
-            const pinInput = document.getElementById('login-code-input');
-            const error = document.getElementById('login-error');
-            const button = document.getElementById('login-submit-btn');
-            const enteredPin = String(pinInput ? pinInput.value : '').trim();
-
-            if (enteredPin !== getStoredLoginCode()) {
-                if (error) { error.textContent = 'رمز الدخول المحلي غير صحيح.'; error.classList.remove('hidden'); }
-                if (pinInput) { pinInput.value = ''; pinInput.focus(); }
                 return;
             }
-
-            if (button) {
-                button.disabled = true;
-                button.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>جارٍ فتح تسجيل Google...</span>';
-            }
-            if (error) error.classList.add('hidden');
-
-            let redirectStarted = false;
-            try {
-                const services = initializeFirebaseServices();
-                // LOCAL يحافظ على تسجيل الحساب، وإذا منعه Safari نستخدم SESSION داخل نفس التبويب.
-                try {
-                    await services.auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
-                } catch (persistenceError) {
-                    console.warn('Firebase LOCAL persistence unavailable; using SESSION:', persistenceError);
-                    await services.auth.setPersistence(firebase.auth.Auth.Persistence.SESSION);
-                }
-                services.auth.languageCode = 'ar';
-
-                const googleProvider = new firebase.auth.GoogleAuthProvider();
-                googleProvider.setCustomParameters({ prompt: 'select_account' });
-
-                if (isIOSBrowser()) {
-                    // iPhone/iPad: تحويل كامل بدلاً من Popup لتفادي حظر Safari للنوافذ المنبثقة.
-                    setGoogleRedirectPending();
-                    redirectStarted = true;
-                    await services.auth.signInWithRedirect(googleProvider);
-                    return;
-                }
-
-                // بقية الأجهزة تستمر باستخدام Popup كما في النسخة السابقة.
-                const credential = await services.auth.signInWithPopup(googleProvider);
-                await completeFirebaseGoogleLogin(credential && credential.user);
-            } catch (loginError) {
-                console.error('Firebase Google login failed:', loginError);
-                clearGoogleRedirectPending();
-                if (error) { error.textContent = getGoogleLoginErrorMessage(loginError); error.classList.remove('hidden'); }
-                if (pinInput) pinInput.value = '';
-            } finally {
-                // عند بدء Redirect ستُعاد تحميل الصفحة؛ لا نعيد الزر إلى حالته إلا إذا لم يبدأ التحويل.
-                if (!redirectStarted && button) {
-                    button.disabled = false;
-                    button.innerHTML = '<i class="fa-brands fa-google"></i><span>تسجيل الدخول باستخدام Google</span>';
-                }
-            }
+            if (error) error.classList.remove('hidden');
+            if (input) { input.value = ''; input.focus(); }
         }
 
         // Keep the login code separate from student data and backups.
-        window.onload = async function() {
+        window.onload = function() {
+            try {
+                const cached = localStorage.getItem('sp_academic_local_data');
+                if (cached) {
+                    const parsed = JSON.parse(cached);
+                    if (parsed && parsed.students) {
+                        appState = parsed;
+                        delete appState.supabaseConfig;
+                        delete appState.googleConfig;
+                        normalizeAppState();
+                    }
+                }
+            } catch(e) {
+                console.warn("Local storage cache read error:", e);
+            }
+
             normalizeAppState();
+            // احفظ التحويلات محلياً أولاً، ثم اقرأ مستند Firebase Firestore قبل السماح بأي كتابة سحابية.
+            persistLocalStateOnly();
             switchTab(1);
-            setCloudStatus('local');
+            initializeFirebaseCloudSync();
             // Restrict code inputs to digits only, including the settings fields created dynamically.
             document.addEventListener('input', event => {
                 const field = event.target;
@@ -6485,18 +6185,8 @@
                     field.value = field.value.replace(/\D/g, '').slice(0, 4);
                 }
             });
-
-            // إذا رجع المستخدم من Google Redirect على iPhone، استعد جلسة Firebase وافتح المنظومة.
-            try {
-                await handleGoogleRedirectReturn();
-            } catch (startupError) {
-                console.error('Firebase login startup error:', startupError);
-            }
-
             const initialLoginInput = document.getElementById('login-code-input');
-            if (initialLoginInput && !document.getElementById('login-gate').classList.contains('login-gate-hidden')) {
-                initialLoginInput.focus();
-            }
+            if (initialLoginInput) initialLoginInput.focus();
         };
     </script>
 </body>
