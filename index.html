@@ -1110,6 +1110,9 @@
         let firebaseAnalyticsInstance = null;
         let cloudReadyForWrites = false;
         let cloudLoadStarted = false;
+        // يحدد ما إذا كان هذا المتصفح يمتلك نسخة محلية محفوظة قبل بدء المزامنة.
+        // عند وجودها تكون هي المصدر المعتمد في أول مزامنة، ولا نستبدلها ببيانات السحابة.
+        let localCacheLoadedAtStartup = false;
         let cloudSaveTimer = null;
         let cloudSaveInProgress = false;
         let cloudSavePending = false;
@@ -1199,41 +1202,74 @@
             if (cloudLoadStarted) return;
             cloudLoadStarted = true;
             setCloudStatus('loading');
+
+            // التقط النسخة المحلية قبل أي طلب شبكي؛ هذه هي البيانات التي يجب عدم فقدانها.
+            const localStateAtSyncStart = getSafeAppStateSnapshot();
+            const shouldUploadLocalCache = localCacheLoadedAtStartup;
+
             try {
                 const db = initFirebaseFirestoreClient();
                 if (!db) throw new Error('تعذر تهيئة مكتبة Firebase Firestore');
 
                 const docRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
-                // محاولة الجلب من الخادم أولاً لضمان أحدث البيانات بين Chrome و Safari
+                // محاولة الجلب من الخادم أولاً لضمان معرفة حالة المستند السحابي.
                 const docSnap = await docRef.get({ source: 'server' }).catch(() => docRef.get());
 
                 if (docSnap && docSnap.exists) {
+                    const localStateChangedDuringSync = JSON.stringify(getSafeAppStateSnapshot()) !== JSON.stringify(localStateAtSyncStart);
+                    const keepLocalState = shouldUploadLocalCache || localStateChangedDuringSync;
                     const row = docSnap.data() || {};
                     const remoteState = row.data;
                     if (!remoteState || typeof remoteState !== 'object' || !Array.isArray(remoteState.students) || !Array.isArray(remoteState.classes)) {
                         throw new Error('سجل main_data موجود في Firestore لكن بنية البيانات غير صالحة');
                     }
-                    appState = remoteState;
-                    delete appState.supabaseConfig;
-                    delete appState.googleConfig;
+
+                    if (keepLocalState) {
+                        // لا تستبدل بيانات هذا الجهاز بالنسخة السحابية؛ ارفع النسخة المحلية الحالية
+                        // (بما فيها أي تعديلات تمت أثناء الاتصال) إلى المستند نفسه.
+                        // set دون merge يمنع بقاء حقول قديمة من نسخة أخرى.
+                        delete appState.supabaseConfig;
+                        delete appState.googleConfig;
+                        normalizeAppState();
+                        persistLocalStateOnly();
+
+                        await docRef.set({
+                            id: FIRESTORE_DOC_ID,
+                            data: sanitizeForFirestore(getSafeAppStateSnapshot()),
+                            updated_at: new Date().toISOString()
+                        });
+
+                        updateStatsBar();
+                        renderContent();
+                        cloudReadyForWrites = true;
+                        setCloudStatus('connected');
+                        lastCloudErrorShown = false;
+                        console.info('Firebase sync: local data uploaded successfully.');
+                    } else {
+                        // جهاز جديد بلا نسخة محلية سابقة: نزّل النسخة السحابية كالمعتاد.
+                        appState = remoteState;
+                        delete appState.supabaseConfig;
+                        delete appState.googleConfig;
+                        normalizeAppState();
+                        persistLocalStateOnly();
+                        updateStatsBar();
+                        renderContent();
+                        cloudReadyForWrites = true;
+                        setCloudStatus('connected');
+                    }
+                } else {
+                    // لا يوجد سجل سحابي بعد: احتفظ بالحالة المحلية الحالية وارفعها أول مرة.
                     normalizeAppState();
                     persistLocalStateOnly();
-                    updateStatsBar();
-                    renderContent();
                     cloudReadyForWrites = true;
-                    setCloudStatus('connected');
-                } else {
-                    // لا يوجد سجل بعد: احتفظ بالبيانات المحلية/الافتراضية وارفعها كنسخة أولى.
-                    cloudReadyForWrites = true;
-                    persistLocalStateOnly();
                     queueCloudSave(0);
                 }
             } catch (cloudError) {
-                console.error('Firebase initial connection failed:', cloudError);
+                console.error('Firebase initial connection/sync failed:', cloudError);
+                // لا نغيّر appState إلى بيانات السحابة عند الفشل؛ تبقى النسخة المحلية كما هي.
                 cloudReadyForWrites = false;
                 setCloudStatus('local');
                 lastCloudErrorShown = true;
-                // تبقى المنظومة قابلة للاستخدام عبر النسخة المحلية إذا تعذر الاتصال.
             }
         }
 
@@ -6162,8 +6198,9 @@
                 const cached = localStorage.getItem('sp_academic_local_data');
                 if (cached) {
                     const parsed = JSON.parse(cached);
-                    if (parsed && parsed.students) {
+                    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.students)) {
                         appState = parsed;
+                        localCacheLoadedAtStartup = true;
                         delete appState.supabaseConfig;
                         delete appState.googleConfig;
                         normalizeAppState();
